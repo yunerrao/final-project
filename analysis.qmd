@@ -1,0 +1,1955 @@
+---
+title: "Has the Association Between Parental Education and Educational Attainment Changed Across Generations?"
+author: "Yuner Rao"
+subtitle: "STATS 506 Final Project - Data Analysis"
+format:
+  html:
+    toc: true
+    toc-depth: 3
+    number-sections: false
+    code-fold: true
+    embed-resources: true
+execute:
+  warning: false
+  message: false
+---
+
+# 1. Research Question
+
+This project investigates the association between parental education and individual educational attainment in the United States, and examines whether this relationship has changed across birth cohorts using the General Social Survey (GSS) cumulative dataset from 1972 to 2024.Data Preparation
+
+# 2. Data Preparation
+
+## 2.1 Load Packages
+
+```{r}
+library(haven)
+library(tidyverse)
+library(broom)
+library(knitr)
+library(survey)
+library(emmeans)
+library(lmtest)
+library(sandwich)
+
+theme_set(theme_minimal(base_size = 12))
+
+```
+
+## 2.2 Import Data
+
+```{r}
+gss_path <- "data/gss7224_r3a.dta"
+
+# Read variable names without loading observations
+gss_metadata <- read_dta(gss_path, n_max = 0)
+
+# Number of variables
+length(names(gss_metadata))
+
+# Check required variables
+required_vars <- c(
+  "educ", "paeduc", "maeduc",
+  "age", "year", "sex"
+)
+
+data.frame(
+  Variable = required_vars,
+  Available = required_vars %in% names(gss_metadata)
+)
+
+# Identify potential survey design variables
+grep(
+  "wtss|weight|vstrat|vpsu",
+  names(gss_metadata),
+  value = TRUE,
+  ignore.case = TRUE
+)
+
+```
+
+```{r}
+# import-data
+
+# Select variables required for the analysis
+selected_vars <- c(
+  "educ", "paeduc", "maeduc",
+  "age", "year", "sex",
+  "wtss", "wtssnr", "wtssall",
+  "wtssps", "wtssnrps",
+  "vstrat", "vpsu"
+)
+
+# Import only selected variables
+gss_raw <- read_dta(
+  gss_path,
+  col_select = all_of(selected_vars)
+)
+
+# Check dataset dimensions
+dim(gss_raw)
+
+# Check variable names
+names(gss_raw)
+
+# Preview the dataset
+head(gss_raw)
+
+# Check memory usage
+format(object.size(gss_raw), units = "MB")
+
+# Check survey year coverage
+range(gss_raw$year, na.rm = TRUE)
+
+# Count distinct survey years
+n_distinct(gss_raw$year, na.rm = TRUE)
+```
+
+The original GSS cumulative dataset contains 6,943 variables. To improve computational efficiency and reproducibility, only 13 variables relevant to the research question and survey design were selected for import. These include respondents' educational attainment, parental education, demographic characteristics, and potential survey weight and sampling design variables. The original observations are retained at this stage before data cleaning and sample selection.
+
+## 2.3 Variable Selection and Inspection
+
+```{r}
+# variable-inspection
+
+variable_info <- tibble(
+  Variable = names(gss_raw),
+  
+  Description = map_chr(
+    gss_raw,
+    ~ {
+      label <- attr(.x, "label")
+      if (is.null(label)) "" else label
+    }
+  ),
+  
+  Data_Type = map_chr(
+    gss_raw,
+    ~ paste(class(.x), collapse = ", ")
+  ),
+  
+  Minimum = map_dbl(
+    gss_raw,
+    ~ min(as.numeric(.x), na.rm = TRUE)
+  ),
+  
+  Maximum = map_dbl(
+    gss_raw,
+    ~ max(as.numeric(.x), na.rm = TRUE)
+  ),
+  
+  Unique_Values = map_int(
+    gss_raw,
+    ~ n_distinct(.x, na.rm = TRUE)
+  )
+)
+
+kable(
+  variable_info,
+  digits = 3,
+  caption = "Overview of Selected GSS Variables"
+)
+```
+
+```{r}
+#variable-coding
+
+# Education coding
+attr(gss_raw$educ, "labels")
+attr(gss_raw$paeduc, "labels")
+attr(gss_raw$maeduc, "labels")
+
+# Age coding
+attr(gss_raw$age, "labels")
+
+# Sex coding
+attr(gss_raw$sex, "labels")
+
+# Distribution of sex
+table(
+  haven::as_factor(gss_raw$sex),
+  useNA = "ifany"
+)
+
+# Distribution of education
+table(
+  as.numeric(gss_raw$educ),
+  useNA = "ifany"
+)
+```
+
+## 2.4 Missing Values and Special Codes
+
+```{r}
+#label: missing-value-summary
+
+missing_summary <- tibble(
+  Variable = names(gss_raw),
+  
+  Total = nrow(gss_raw),
+  
+  Missing = map_int(
+    gss_raw,
+    ~ sum(is.na(.x))
+  ),
+  
+  Valid = Total - Missing,
+  
+  Missing_Percent = 100 * Missing / Total
+) %>%
+  arrange(desc(Missing_Percent))
+
+kable(
+  missing_summary,
+  digits = 2,
+  caption = "Missing Values in Selected GSS Variables"
+)
+```
+
+```{r}
+missing_summary %>%
+  filter(Variable %in% required_vars) %>%
+  ggplot(
+    aes(
+      x = reorder(Variable, Missing_Percent),
+      y = Missing_Percent
+    )
+  ) +
+  geom_col(
+    fill = "steelblue",
+    width = 0.65
+  ) +
+  geom_text(
+    aes(
+      label = sprintf("%.2f%%", Missing_Percent)
+    ),
+    hjust = -0.15,
+    size = 3.5
+  ) +
+  coord_flip() +
+  scale_y_continuous(
+    expand = expansion(mult = c(0, 0.2))
+  ) +
+  labs(
+    title = "Missing Data in Core Research Variables",
+    subtitle = "GSS cumulative dataset, 1972–2024",
+    x = NULL,
+    y = "Missing observations (%)"
+  ) +
+  theme_minimal()
+
+```
+
+```{r}
+#| label: missing-by-year
+#| fig-width: 8
+#| fig-height: 4
+
+missing_by_year <- gss_raw %>%
+  mutate(year = as.numeric(year)) %>%
+  filter(!is.na(year)) %>%
+  group_by(year) %>%
+  summarise(
+    N = n(),
+    Father_Missing = 100 * mean(is.na(paeduc)),
+    Mother_Missing = 100 * mean(is.na(maeduc)),
+    .groups = "drop"
+  )
+
+missing_by_year %>%
+  pivot_longer(
+    cols = c(Father_Missing, Mother_Missing),
+    names_to = "Parent",
+    values_to = "Missing_Percent"
+  ) %>%
+  mutate(
+    Parent = recode(
+      Parent,
+      Father_Missing = "Father",
+      Mother_Missing = "Mother"
+    )
+  ) %>%
+  ggplot(
+    aes(
+      x = year,
+      y = Missing_Percent,
+      color = Parent
+    )
+  ) +
+  geom_line(linewidth = 0.9) +
+  geom_point(size = 1.5) +
+  labs(
+    title = "Missing Parental Education Information Over Time",
+    x = "Survey year",
+    y = "Missing observations (%)",
+    color = "Parent"
+  ) +
+  theme_minimal() +
+  theme(legend.position = "bottom")
+```
+
+Missing data are concentrated in parental education variables, with 28.77% of observations missing paternal education and 16.17% missing maternal education. In contrast, missingness in respondents' education, age, and sex is relatively limited. Both parental education variables exhibit a pronounced spike in missingness around 2006, suggesting possible differences in data collection across survey years. These patterns raise concerns about potential selection bias in complete-case analysis. Sensitivity analyses will therefore examine whether the main findings are robust to alternative sample restrictions.
+
+## 2.5 Data Cleaning
+
+```{r}
+# convert-data-types
+
+gss_numeric <- gss_raw %>%
+  mutate(
+    across(
+      everything(),
+      ~ as.numeric(haven::zap_missing(.x))
+    ),
+    sex = factor(
+      sex,
+      levels = c(1, 2),
+      labels = c("Male", "Female")
+    )
+  )
+
+glimpse(gss_numeric)
+```
+
+```{r}
+#sample-selection
+
+# Step 1: Valid age and survey year
+sample1 <- gss_numeric %>%
+  filter(!is.na(age), !is.na(year))
+
+# Step 2: Respondents aged 30 or older
+sample2 <- sample1 %>%
+  filter(age >= 30)
+
+# Step 3: Valid respondent education
+sample3 <- sample2 %>%
+  filter(
+    !is.na(educ),
+    between(educ, 0, 20)
+  )
+
+# Step 4: Valid paternal education
+sample4 <- sample3 %>%
+  filter(
+    !is.na(paeduc),
+    between(paeduc, 0, 20)
+  )
+
+# Step 5: Valid sex information
+gss_clean <- sample4 %>%
+  filter(!is.na(sex))
+
+dim(gss_clean)
+head(gss_clean)
+```
+
+```{r}
+#sample-selection-table
+
+sample_flow <- tibble(
+  Stage = c(
+    "Original GSS sample",
+    "Valid age and survey year",
+    "Age 30 or older",
+    "Valid respondent education",
+    "Valid paternal education",
+    "Valid sex information"
+  ),
+  N = c(
+    nrow(gss_raw),
+    nrow(sample1),
+    nrow(sample2),
+    nrow(sample3),
+    nrow(sample4),
+    nrow(gss_clean)
+  )
+) %>%
+  mutate(
+    Removed = lag(N, default = first(N)) - N,
+    Retained_Percent = 100 * N / first(N)
+  )
+
+kable(
+  sample_flow,
+  digits = 2,
+  caption = "Sample Selection Process"
+)
+```
+
+```{r}
+# sample-selection-plot
+#| fig-width: 8
+#| fig-height: 4.5
+
+sample_flow %>%
+  mutate(
+    Stage = factor(
+      Stage,
+      levels = rev(Stage)
+    )
+  ) %>%
+  ggplot(aes(x = Stage, y = N)) +
+  geom_col(
+    fill = "steelblue",
+    width = 0.65
+  ) +
+  geom_text(
+    aes(label = scales::comma(N)),
+    hjust = -0.15,
+    size = 3.5
+  ) +
+  coord_flip() +
+  scale_y_continuous(
+    labels = scales::comma,
+    expand = expansion(mult = c(0, 0.2))
+  ) +
+  labs(
+    title = "Sample Selection Process",
+    subtitle = "GSS cumulative dataset, 1972–2024",
+    x = NULL,
+    y = "Number of observations"
+  ) +
+  theme_minimal()
+```
+
+The original GSS cumulative dataset contains 75,699 observations. The sample was restricted to respondents aged 30 or older to reduce the likelihood of incomplete educational attainment. Observations with missing or invalid information on age, survey year, respondents' education, paternal education, or sex were excluded. This procedure resulted in an analytical sample of 42,487 respondents, representing 56.13% of the original sample. Missing maternal education and survey weight information were retained for separate sensitivity analyses. The substantial loss of observations due to missing paternal education highlights potential selection bias.
+
+## 2.6 Birth Cohort Construction
+
+```{r}
+#construct-birth-cohort
+
+analysis_data <- gss_clean %>%
+  mutate(
+    birth_year = year - age,
+    
+    cohort = case_when(
+      birth_year < 1940 ~ "Before 1940",
+      birth_year < 1960 ~ "1940-1959",
+      birth_year < 1980 ~ "1960-1979",
+      TRUE ~ "1980 or later"
+    ),
+    
+    cohort = factor(
+      cohort,
+      levels = c(
+        "Before 1940",
+        "1940-1959",
+        "1960-1979",
+        "1980 or later"
+      )
+    )
+  )
+
+# Check estimated birth year range
+range(analysis_data$birth_year)
+
+# Check cohort levels
+levels(analysis_data$cohort)
+
+# Preview the constructed variables
+analysis_data %>%
+  select(year, age, birth_year, cohort) %>%
+  head(10)
+
+# Check dataset dimensions
+dim(analysis_data)
+
+```
+
+```{r}
+# cohort-summary
+
+cohort_summary <- analysis_data %>%
+  group_by(cohort) %>%
+  summarise(
+    N = n(),
+    Min_Birth_Year = min(birth_year),
+    Max_Birth_Year = max(birth_year),
+    Min_Survey_Year = min(year),
+    Max_Survey_Year = max(year),
+    Survey_Years = n_distinct(year),
+    Mean_Age = mean(age),
+    .groups = "drop"
+  ) %>%
+  mutate(
+    Percentage = 100 * N / sum(N)
+  )
+
+kable(
+  cohort_summary,
+  digits = 2,
+  caption = "Sample Characteristics by Birth Cohort"
+)
+```
+
+```{r}
+# cohort-distribution
+#| fig-width: 8
+#| fig-height: 4.5
+
+ggplot(
+  cohort_summary,
+  aes(x = cohort, y = N)
+) +
+  geom_col(
+    fill = "steelblue",
+    width = 0.65
+  ) +
+  geom_text(
+    aes(
+      label = paste0(
+        scales::comma(N),
+        "\n(",
+        round(Percentage, 1),
+        "%)"
+      )
+    ),
+    vjust = -0.4,
+    size = 3.5
+  ) +
+  scale_y_continuous(
+    labels = scales::comma,
+    expand = expansion(mult = c(0, 0.2))
+  ) +
+  labs(
+    title = "Sample Distribution by Birth Cohort",
+    subtitle = "Respondents aged 30 or older",
+    x = "Birth cohort",
+    y = "Number of respondents"
+  ) +
+  theme_minimal()
+```
+
+Birth year was approximated by subtracting respondents' age from the survey year. Respondents were classified into four birth cohorts: before 1940, 1940–1959, 1960–1979, and 1980 or later. The analytical sample consists of 13,080, 17,060, 9,720, and 2,627 respondents in these cohorts, respectively. Younger cohorts have smaller sample sizes and more limited survey-year coverage. Differences in age composition and survey periods should therefore be considered when interpreting cross-cohort differences in educational associations.
+
+## 2.7 Survey Weight Inspection
+
+```{r}
+# survey-weight-summary
+
+weight_vars <- c(
+  "wtss", "wtssnr", "wtssall",
+  "wtssps", "wtssnrps"
+)
+
+weight_summary <- analysis_data %>%
+  select(all_of(weight_vars)) %>%
+  pivot_longer(
+    cols = everything(),
+    names_to = "Weight",
+    values_to = "Value"
+  ) %>%
+  group_by(Weight) %>%
+  summarise(
+    Total = n(),
+    Valid = sum(is.finite(Value) & Value > 0),
+    Missing = sum(is.na(Value)),
+    Nonpositive = sum(Value <= 0, na.rm = TRUE),
+    Coverage = 100 * Valid / Total,
+    .groups = "drop"
+  ) %>%
+  arrange(desc(Coverage))
+
+kable(
+  weight_summary,
+  digits = 2,
+  caption = "Survey Weight Availability"
+)
+```
+
+```{r}
+#| label: survey-weight-by-year
+#| fig-width: 9
+#| fig-height: 5
+
+weight_by_year <- analysis_data %>%
+  select(year, all_of(weight_vars)) %>%
+  pivot_longer(
+    cols = all_of(weight_vars),
+    names_to = "Weight",
+    values_to = "Value"
+  ) %>%
+  group_by(year, Weight) %>%
+  summarise(
+    Coverage = 100 * mean(
+      is.finite(Value) & Value > 0
+    ),
+    .groups = "drop"
+  )
+
+ggplot(
+  weight_by_year,
+  aes(x = year, y = Coverage, color = Weight)
+) +
+  geom_line(linewidth = 0.8) +
+  geom_point(size = 1.2) +
+  labs(
+    title = "Survey Weight Availability Over Time",
+    x = "Survey year",
+    y = "Valid weight coverage (%)",
+    color = "Weight variable"
+  ) +
+  theme_minimal() +
+  theme(legend.position = "bottom")
+```
+
+```{r}
+# survey-design-coverage
+
+design_summary <- analysis_data %>%
+  group_by(cohort) %>%
+  summarise(
+    N = n(),
+    Valid_Strata = sum(!is.na(vstrat)),
+    Valid_PSU = sum(!is.na(vpsu)),
+    Design_Coverage = 100 * mean(
+      !is.na(vstrat) & !is.na(vpsu)
+    ),
+    .groups = "drop"
+  )
+
+kable(
+  design_summary,
+  digits = 2,
+  caption = "Survey Design Availability by Birth Cohort"
+)
+```
+
+Following the official GSS weighting recommendations, WTSSPS was selected for weighted analyses because it covers the entire 1972–2024 study period. All 42,487 respondents in the analytical sample have valid positive WTSSPS weights. However, complete information on survey strata and primary sampling units is available for only 94.53% of the sample, with missing design information concentrated in older birth cohorts. Unweighted and weighted regression results will be compared to assess the robustness of the observed educational associations.
+
+## 2.8 Final Analytical Sample
+
+```{r}
+#final-data-validation
+
+stopifnot(
+  nrow(analysis_data) == 42487,
+  all(analysis_data$age >= 30),
+  all(between(analysis_data$educ, 0, 20)),
+  all(between(analysis_data$paeduc, 0, 20)),
+  all(!is.na(analysis_data$sex)),
+  all(!is.na(analysis_data$cohort)),
+  all(!is.na(analysis_data$birth_year)),
+  all(is.finite(analysis_data$wtssps)),
+  all(analysis_data$wtssps > 0),
+  all(analysis_data$birth_year ==
+        analysis_data$year - analysis_data$age),
+  nlevels(analysis_data$cohort) == 4
+)
+
+cat("All data validation checks passed.")
+```
+
+```{r}
+#final-sample-summary
+
+final_summary <- tibble(
+  Characteristic = c(
+    "Original sample size",
+    "Final analytical sample size",
+    "Sample retention (%)",
+    "Number of survey years",
+    "First survey year",
+    "Last survey year",
+    "Earliest estimated birth year",
+    "Latest estimated birth year",
+    "Number of birth cohorts",
+    "Valid survey weights (%)"
+  ),
+  Value = c(
+    nrow(gss_raw),
+    nrow(analysis_data),
+    round(
+      100 * nrow(analysis_data) / nrow(gss_raw),
+      2
+    ),
+    n_distinct(analysis_data$year),
+    min(analysis_data$year),
+    max(analysis_data$year),
+    min(analysis_data$birth_year),
+    max(analysis_data$birth_year),
+    n_distinct(analysis_data$cohort),
+    100 * mean(
+      is.finite(analysis_data$wtssps) &
+        analysis_data$wtssps > 0
+    )
+  )
+)
+
+kable(
+  final_summary,
+  caption = "Final Analytical Sample Overview"
+)
+
+```
+
+```{r}
+#save-clean-data
+
+saveRDS(
+  analysis_data,
+  file = "output/gss_analysis_data.rds"
+)
+
+write_csv(
+  sample_flow,
+  "output/sample_selection.csv"
+)
+
+write_csv(
+  cohort_summary,
+  "output/cohort_summary.csv"
+)
+
+# Verify saved files
+list.files("output")
+
+# Verify saved dataset
+identical(
+  analysis_data,
+  readRDS("output/gss_analysis_data.rds")
+)
+```
+
+# 3. Exploratory Data Analysis
+
+### 3.1 Descriptive Statistics
+
+```{r}
+#| label: overall-descriptive-statistics
+
+descriptive_stats <- analysis_data %>%
+  select(educ, paeduc, maeduc, age) %>%
+  pivot_longer(
+    cols = everything(),
+    names_to = "Variable",
+    values_to = "Value"
+  ) %>%
+  group_by(Variable) %>%
+  summarise(
+    N = sum(!is.na(Value)),
+    Missing = sum(is.na(Value)),
+    Mean = mean(Value, na.rm = TRUE),
+    SD = sd(Value, na.rm = TRUE),
+    Median = median(Value, na.rm = TRUE),
+    Min = min(Value, na.rm = TRUE),
+    Max = max(Value, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+kable(
+  descriptive_stats,
+  digits = 2,
+  caption = "Descriptive Statistics of Key Variables"
+)
+```
+
+```{r}
+#| label: descriptive-statistics-by-cohort
+
+cohort_descriptive <- analysis_data %>%
+  group_by(cohort) %>%
+  summarise(
+    N = n(),
+    Mean_Educ = mean(educ),
+    SD_Educ = sd(educ),
+    Mean_Paeduc = mean(paeduc),
+    SD_Paeduc = sd(paeduc),
+    Mean_Maeduc = mean(maeduc, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+kable(
+  cohort_descriptive,
+  digits = 2,
+  caption = "Educational Characteristics by Birth Cohort"
+)
+```
+
+```{r}
+#| label: education-distribution
+#| fig-width: 9
+#| fig-height: 5
+
+education_long <- analysis_data %>%
+  select(educ, paeduc, maeduc) %>%
+  pivot_longer(
+    cols = everything(),
+    names_to = "Person",
+    values_to = "Education"
+  ) %>%
+  filter(!is.na(Education)) %>%
+  mutate(
+    Person = factor(
+      Person,
+      levels = c("educ", "paeduc", "maeduc"),
+      labels = c("Respondent", "Father", "Mother")
+    )
+  )
+
+ggplot(
+  education_long,
+  aes(x = Education, fill = Person)
+) +
+  geom_histogram(
+    binwidth = 1,
+    boundary = -0.5,
+    color = "white"
+  ) +
+  facet_wrap(
+    ~ Person,
+    nrow = 1
+  ) +
+  scale_x_continuous(
+    breaks = seq(0, 20, 4)
+  ) +
+  scale_y_continuous(
+    labels = scales::comma
+  ) +
+  labs(
+    title = "Distribution of Educational Attainment",
+    subtitle = "Respondents and their parents",
+    x = "Years of education",
+    y = "Number of observations"
+  ) +
+  theme_minimal() +
+  theme(legend.position = "none")
+```
+
+Respondents completed an average of 13.53 years of education, compared with 10.60 years for fathers and 10.88 years for mothers. Average educational attainment increased across successive birth cohorts for both respondents and their parents. However, the average educational gap between respondents and their fathers declined from approximately 3.75 years in the earliest cohort to 1.82 years in the youngest cohort. This narrowing gap does not necessarily imply a weaker intergenerational educational association, motivating further correlation and regression analyses.
+
+### 3.2 Educational Attainment Across Cohorts
+
+```{r}
+cohort_education_long <- cohort_descriptive %>%
+  select(
+    cohort,
+    Mean_Educ,
+    Mean_Paeduc,
+    Mean_Maeduc
+  ) %>%
+  pivot_longer(
+    cols = -cohort,
+    names_to = "Person",
+    values_to = "Mean_Education"
+  ) %>%
+  mutate(
+    Person = factor(
+      Person,
+      levels = c(
+        "Mean_Educ",
+        "Mean_Paeduc",
+        "Mean_Maeduc"
+      ),
+      labels = c(
+        "Respondent",
+        "Father",
+        "Mother"
+      )
+    )
+  )
+
+ggplot(
+  cohort_education_long,
+  aes(
+    x = cohort,
+    y = Mean_Education,
+    color = Person,
+    group = Person
+  )
+) +
+  geom_line(linewidth = 1) +
+  geom_point(size = 3) +
+  scale_color_manual(
+    values = c(
+      "Respondent" = "#D55E00",
+      "Father" = "#0072B2",
+      "Mother" = "#009E73"
+    )
+  ) +
+  labs(
+    title = "Educational Attainment Across Birth Cohorts",
+    subtitle = "Unweighted sample means",
+    x = "Birth cohort",
+    y = "Mean years of education",
+    color = NULL
+  ) +
+  theme_minimal() +
+  theme(legend.position = "bottom")
+```
+
+```{r}
+education_gap <- analysis_data %>%
+  mutate(
+    paternal_gap = educ - paeduc
+  ) %>%
+  group_by(cohort) %>%
+  summarise(
+    N = n(),
+    Mean_Gap = mean(paternal_gap),
+    SD_Gap = sd(paternal_gap),
+    Median_Gap = median(paternal_gap),
+    Higher_Education = 100 * mean(paternal_gap > 0),
+    Same_Education = 100 * mean(paternal_gap == 0),
+    Lower_Education = 100 * mean(paternal_gap < 0),
+    .groups = "drop"
+  )
+
+knitr::kable(
+  education_gap,
+  digits = 2,
+  caption = "Intergenerational Educational Gaps by Birth Cohort"
+)
+```
+
+```{r}
+ggplot(
+  education_gap,
+  aes(x = cohort, y = Mean_Gap)
+) +
+  geom_col(
+    fill = "steelblue",
+    width = 0.6
+  ) +
+  geom_text(
+    aes(label = sprintf("%.2f", Mean_Gap)),
+    vjust = -0.5,
+    size = 4
+  ) +
+  scale_y_continuous(
+    expand = expansion(mult = c(0, 0.15))
+  ) +
+  labs(
+    title = "Intergenerational Educational Gap",
+    subtitle = "Respondent's education minus father's education",
+    x = "Birth cohort",
+    y = "Mean difference in years"
+  ) +
+  theme_minimal()
+```
+
+Educational attainment increased across successive birth cohorts for both respondents and their parents. However, the average educational gap between respondents and their fathers declined from 3.74 to 1.82 years. Similarly, the proportion of respondents exceeding their fathers' educational attainment decreased from 75.70% to 56.87%, suggesting a decline in absolute upward educational mobility within the analytical sample. One possible explanation is that rising parental education leaves less room for further educational advancement. However, these descriptive patterns do not establish whether the strength of the intergenerational educational association has changed.
+
+### 3.3 Correlation Analysis
+
+```{r}
+overall_correlation <- analysis_data %>%
+  summarise(
+    Father_Child = cor(educ, paeduc),
+    Mother_Child = cor(
+      educ, maeduc,
+      use = "complete.obs"
+    ),
+    Father_Mother = cor(
+      paeduc, maeduc,
+      use = "complete.obs"
+    )
+  )
+
+knitr::kable(
+  overall_correlation,
+  digits = 4,
+  caption = "Overall Educational Correlations"
+)
+```
+
+```{r}
+cohort_correlation <- analysis_data %>%
+  group_by(cohort) %>%
+  summarise(
+    N = n(),
+    N_Mother = sum(!is.na(maeduc)),
+    Father_Child = cor(educ, paeduc),
+    Mother_Child = cor(
+      educ, maeduc,
+      use = "complete.obs"
+    ),
+    .groups = "drop"
+  )
+
+knitr::kable(
+  cohort_correlation,
+  digits = 4,
+  caption = "Educational Correlations by Birth Cohort"
+)
+```
+
+```{r}
+correlation_long <- cohort_correlation %>%
+  select(cohort, Father_Child, Mother_Child) %>%
+  pivot_longer(
+    cols = -cohort,
+    names_to = "Parent",
+    values_to = "Correlation"
+  ) %>%
+  mutate(
+    Parent = recode(
+      Parent,
+      Father_Child = "Father",
+      Mother_Child = "Mother"
+    )
+  )
+
+ggplot(
+  correlation_long,
+  aes(
+    x = cohort,
+    y = Correlation,
+    color = Parent,
+    group = Parent
+  )
+) +
+  geom_line(linewidth = 1) +
+  geom_point(size = 3) +
+  scale_color_manual(
+    values = c(
+      "Father" = "#0072B2",
+      "Mother" = "#009E73"
+    )
+  ) +
+  scale_y_continuous(limits = c(-1, 1)) +
+  labs(
+    title = "Intergenerational Educational Correlation",
+    subtitle = "Pearson correlations by birth cohort",
+    x = "Birth cohort",
+    y = "Correlation coefficient",
+    color = NULL
+  ) +
+  theme_minimal() +
+  theme(legend.position = "bottom")
+```
+
+Parental education remained positively associated with respondents' educational attainment across all birth cohorts. The father–child correlation ranged from 0.4306 to 0.4770, while the mother–child correlation ranged from 0.4018 to 0.4768. Although both correlations were lower in the youngest cohort than in the earliest cohort, neither exhibited a consistently declining trend. Furthermore, the pooled father–child correlation exceeded all cohort-specific correlations, suggesting that differences in educational attainment across cohorts may contribute to the overall association. These findings motivate regression models that account for birth cohort and formally test changes in the intergenerational educational association.
+
+### 3.4 Relationship Visualization
+
+```{r}
+relationship_plot <- ggplot(
+  analysis_data,
+  aes(x = paeduc, y = educ)
+) +
+  geom_count(
+    color = "steelblue",
+    alpha = 0.45
+  ) +
+  geom_smooth(
+    method = "lm",
+    formula = y ~ x,
+    color = "#D55E00",
+    linewidth = 1,
+    se = TRUE
+  ) +
+  facet_wrap(~ cohort, ncol = 2) +
+  scale_x_continuous(
+    breaks = seq(0, 20, 4)
+  ) +
+  scale_y_continuous(
+    breaks = seq(0, 20, 4)
+  ) +
+  scale_size_area(max_size = 7) +
+  labs(
+    title = "Intergenerational Educational Association",
+    subtitle = "Linear relationships across birth cohorts",
+    x = "Father's years of education",
+    y = "Respondent's years of education",
+    size = "Observations"
+  ) +
+  theme_minimal() +
+  theme(legend.position = "bottom")
+
+relationship_plot
+```
+
+```{r}
+cohort_regression_plot <- ggplot(
+  analysis_data,
+  aes(
+    x = paeduc,
+    y = educ,
+    color = cohort
+  )
+) +
+  geom_smooth(
+    method = "lm",
+    formula = y ~ x,
+    se = TRUE,
+    linewidth = 1.1
+  ) +
+  scale_color_brewer(palette = "Dark2") +
+  scale_x_continuous(
+    breaks = seq(0, 20, 4)
+  ) +
+  labs(
+    title = "Educational Association Across Birth Cohorts",
+    subtitle = "Unadjusted OLS regression lines",
+    x = "Father's years of education",
+    y = "Predicted respondent education",
+    color = "Birth cohort"
+  ) +
+  theme_minimal() +
+  theme(legend.position = "bottom")
+
+cohort_regression_plot
+```
+
+```{r}
+ggsave(
+  filename = "figures/relationship_by_cohort.png",
+  plot = relationship_plot,
+  width = 10,
+  height = 7,
+  dpi = 300
+)
+
+ggsave(
+  filename = "figures/cohort_regression_lines.png",
+  plot = cohort_regression_plot +
+    theme(
+      legend.position = "bottom"
+    ) +
+    guides(
+      color = guide_legend(nrow = 2)
+    ),
+  width = 9,
+  height = 6,
+  dpi = 300
+)
+```
+
+### 3.5 Preliminary Findings
+
+The exploratory analysis reveals substantial educational expansion across birth cohorts, accompanied by a decline in absolute upward educational mobility. Despite these changes, parental education remains positively associated with respondents' educational attainment across all cohorts. Both the correlation coefficients and preliminary regression lines suggest modest, non-monotonic changes in the strength of this association. These findings highlight the distinction between improvements in overall educational attainment and changes in intergenerational educational association. Formal regression analysis is therefore needed to determine whether cohort-specific differences in the association are statistically significant.
+
+# 4. Statistical Modeling
+
+### 4.1 Baseline OLS Model
+
+```{r}
+model1 <- lm(
+  educ ~ paeduc,
+  data = analysis_data
+)
+
+summary(model1)
+```
+
+```{r}
+model1_coefficients <- broom::tidy(
+  model1,
+  conf.int = TRUE,
+  conf.level = 0.95
+)
+
+knitr::kable(
+  model1_coefficients,
+  digits = 4,
+  col.names = c(
+    "Term",
+    "Estimate",
+    "Std. Error",
+    "t Statistic",
+    "p-value",
+    "95% CI Lower",
+    "95% CI Upper"
+  ),
+  caption = "Baseline OLS Regression Results"
+)
+```
+
+```{r}
+model1_fit <- broom::glance(model1) %>%
+  select(
+    nobs,
+    r.squared,
+    adj.r.squared,
+    sigma,
+    statistic,
+    p.value,
+    AIC,
+    BIC
+  )
+
+knitr::kable(
+  model1_fit,
+  digits = 4,
+  caption = "Baseline Model Fit Statistics"
+)
+```
+
+The baseline OLS model reveals a positive association between paternal education and respondents' educational attainment. Each additional year of paternal education is associated with approximately 0.376 additional years of respondent education (95% CI: \[0.370, 0.382\], p \< 0.001). The model explains 25.88% of the observed variation in educational attainment. However, this unadjusted association may partly reflect differences in educational attainment across birth cohorts.
+
+### 4.2 Cohort-Adjusted Model
+
+```{r}
+analysis_data$cohort <- relevel(
+  factor(analysis_data$cohort),
+  ref = "Before 1940"
+)
+
+model2 <- lm(
+  educ ~ paeduc + cohort,
+  data = analysis_data
+)
+
+summary(model2)
+```
+
+```{r}
+model2_coefficients <- broom::tidy(
+  model2,
+  conf.int = TRUE,
+  conf.level = 0.95
+)
+
+knitr::kable(
+  model2_coefficients,
+  digits = 4,
+  caption = "Cohort-Adjusted OLS Regression Results"
+)
+```
+
+```{r}
+model12_comparison <- bind_rows(
+  broom::glance(model1),
+  broom::glance(model2),
+  .id = "Model"
+) %>%
+  mutate(
+    Model = c("Baseline OLS", "Cohort-Adjusted")
+  ) %>%
+  select(
+    Model,
+    nobs,
+    r.squared,
+    adj.r.squared,
+    sigma,
+    AIC,
+    BIC
+  )
+
+knitr::kable(
+  model12_comparison,
+  digits = 4,
+  caption = "Comparison of Baseline and Cohort-Adjusted Models"
+)
+```
+
+```{r}
+anova(model1, model2)
+```
+
+After adjusting for birth cohort, the estimated coefficient of paternal education decreases from 0.3762 to 0.3436, representing an approximately 8.66% reduction. This suggests that differences in educational attainment across birth cohorts partly account for the unadjusted association. Nevertheless, paternal education remains positively associated with respondents' educational attainment (95% CI: \[0.3372, 0.3500\], p \< 0.001). Adding birth cohort increases R² from 0.2588 to 0.2756, and the nested F-test indicates a statistically significant improvement in model fit (F = 327.73, p \< 0.001), although the increase in explained variation is modest.
+
+### 4.3 Sex-Adjusted Model
+
+```{r}
+analysis_data$sex <- relevel(
+  factor(analysis_data$sex),
+  ref = "Male"
+)
+
+model3 <- lm(
+  educ ~ paeduc + cohort + sex,
+  data = analysis_data
+)
+
+summary(model3)
+```
+
+```{r}
+model3_coefficients <- broom::tidy(
+  model3,
+  conf.int = TRUE,
+  conf.level = 0.95
+)
+
+knitr::kable(
+  model3_coefficients,
+  digits = 4,
+  caption = "Sex-Adjusted OLS Regression Results"
+)
+```
+
+```{r}
+model123_comparison <- bind_rows(
+  broom::glance(model1),
+  broom::glance(model2),
+  broom::glance(model3),
+  .id = "Model"
+) %>%
+  mutate(
+    Model = c(
+      "Baseline OLS",
+      "Cohort-Adjusted",
+      "Sex-Adjusted"
+    )
+  ) %>%
+  select(
+    Model,
+    nobs,
+    r.squared,
+    adj.r.squared,
+    sigma,
+    AIC,
+    BIC
+  )
+
+knitr::kable(
+  model123_comparison,
+  digits = 4,
+  caption = "Comparison of the Three OLS Models"
+)
+```
+
+```{r}
+anova(model2, model3)
+```
+
+After controlling for sex and birth cohort, the estimated coefficient of paternal education remains nearly unchanged at 0.3434 (95% CI: \[0.3370, 0.3499\]), suggesting that adjustment for sex has little influence on the estimated association. Female respondents are predicted to have approximately 0.173 fewer years of education than male respondents, holding paternal education and birth cohort constant. Although the nested F-test indicates a statistically significant improvement in model fit (F = 41.734, p \< 0.001), the increase in R² from 0.2756 to 0.2763 is negligible.
+
+### 4.4 Interaction Model
+
+```{r}
+model4 <- lm(
+  educ ~ paeduc * cohort + sex,
+  data = analysis_data
+)
+
+summary(model4)
+```
+
+```{r}
+model4_coefficients <- broom::tidy(
+  model4,
+  conf.int = TRUE,
+  conf.level = 0.95
+)
+
+knitr::kable(
+  model4_coefficients,
+  digits = 4,
+  caption = "Interaction Model Regression Results"
+)
+```
+
+```{r}
+model_comparison <- bind_rows(
+  broom::glance(model1),
+  broom::glance(model2),
+  broom::glance(model3),
+  broom::glance(model4),
+  .id = "Model"
+) %>%
+  mutate(
+    Model = c(
+      "Baseline OLS",
+      "Cohort-Adjusted",
+      "Sex-Adjusted",
+      "Interaction Model"
+    )
+  ) %>%
+  select(
+    Model,
+    nobs,
+    r.squared,
+    adj.r.squared,
+    sigma,
+    AIC,
+    BIC
+  )
+
+knitr::kable(
+  model_comparison,
+  digits = 4,
+  caption = "Comparison of Four OLS Models"
+)
+```
+
+```{r}
+anova(model3, model4)
+```
+
+The interaction model provides evidence that the association between paternal education and respondents' educational attainment differs across birth cohorts. A nested F-test comparing the additive and interaction models rejects the hypothesis of equal slopes (F(3, 42478) = 26.396, p \< 0.001). After adjusting for sex, the estimated slopes are 0.3803, 0.3119, 0.3472, and 0.3298 across the four successive birth cohorts. All three later cohorts exhibit significantly weaker associations than the pre-1940 cohort. However, the pattern is non-monotonic, suggesting that intergenerational educational persistence has not declined consistently across generations. Although the interaction model provides only a modest improvement in R², it directly addresses the central research question.
+
+### 4.5 Cohort-Specific Slopes and Confidence Intervals
+
+```{r}
+# Extract coefficients and covariance matrix
+beta <- coef(model4)
+V <- vcov(model4)
+
+# Construct linear contrasts
+L <- matrix(
+  0,
+  nrow = 4,
+  ncol = length(beta),
+  dimnames = list(
+    levels(analysis_data$cohort),
+    names(beta)
+  )
+)
+
+L[, "paeduc"] <- 1
+
+L[2, "paeduc:cohort1940-1959"] <- 1
+L[3, "paeduc:cohort1960-1979"] <- 1
+L[4, "paeduc:cohort1980 or later"] <- 1
+
+# Calculate cohort-specific slopes
+slope_estimates <- as.vector(L %*% beta)
+
+# Calculate standard errors
+slope_se <- sqrt(diag(L %*% V %*% t(L)))
+
+# Critical value
+critical_value <- qt(
+  0.975,
+  df = df.residual(model4)
+)
+
+# Construct results table
+cohort_slopes <- tibble(
+  cohort = factor(
+    rownames(L),
+    levels = levels(analysis_data$cohort)
+  ),
+  Estimate = slope_estimates,
+  SE = slope_se,
+  CI_Lower = Estimate - critical_value * SE,
+  CI_Upper = Estimate + critical_value * SE
+)
+
+knitr::kable(
+  cohort_slopes,
+  digits = 4,
+  caption = "Cohort-Specific Paternal Education Slopes"
+)
+```
+
+```{r}
+ggplot(
+  cohort_slopes,
+  aes(x = cohort, y = Estimate)
+) +
+  geom_line(
+    aes(group = 1),
+    color = "steelblue",
+    linewidth = 0.8
+  ) +
+  geom_errorbar(
+    aes(
+      ymin = CI_Lower,
+      ymax = CI_Upper
+    ),
+    width = 0.12,
+    color = "steelblue",
+    linewidth = 0.8
+  ) +
+  geom_point(
+    size = 3.5,
+    color = "steelblue"
+  ) +
+  geom_text(
+    aes(
+      y = CI_Upper,
+      label = sprintf("%.3f", Estimate)
+    ),
+    vjust = -0.8,
+    size = 3.5
+  ) +
+  scale_y_continuous(
+    expand = expansion(mult = c(0.1, 0.2))
+  ) +
+  labs(
+    title = "Educational Association Across Cohorts",
+    subtitle = "Sex-adjusted OLS estimates with 95% CIs",
+    x = "Birth cohort",
+    y = "Paternal education coefficient",
+    caption = "Source: GSS 1972–2024."
+  ) +
+  theme_minimal(base_size = 12)
+```
+
+The estimated association between paternal education and respondents' educational attainment remains positive across all four birth cohorts, with coefficients ranging from 0.312 to 0.380. All cohort-specific 95% confidence intervals exclude zero. However, the association exhibits a non-monotonic pattern rather than a consistent decline across generations. The youngest cohort has the widest confidence interval, reflecting greater estimation uncertainty, likely due in part to its smaller sample size. These findings suggest that intergenerational educational persistence remains substantial despite changes in its magnitude across birth cohorts.
+
+### 5. Model Diagnostics
+
+```{r}
+old_par <- par(mfrow = c(2, 2))
+
+plot(model4, which = c(1, 2, 3, 5))
+
+par(old_par)
+```
+
+```{r}
+diagnostic_summary <- tibble(
+  Sample_Size = nobs(model4),
+  Mean_Residual = mean(residuals(model4)),
+  Residual_SD = sd(residuals(model4)),
+  Max_Leverage = max(hatvalues(model4)),
+  Max_Cooks_Distance = max(cooks.distance(model4)),
+  High_Standardized_Residuals =
+    sum(abs(rstandard(model4)) > 3)
+)
+
+knitr::kable(
+  diagnostic_summary,
+  digits = 4,
+  caption = "OLS Model Diagnostic Summary"
+)
+```
+
+The residual diagnostics reveal no pronounced nonlinear pattern, suggesting that the linear specification is broadly reasonable. However, the Q-Q plot indicates departures from normality, particularly in the lower tail, while the scale-location plot suggests heteroskedasticity. The maximum Cook's distance is 0.0083, providing little evidence of extreme individual influence. Given these diagnostic findings, heteroskedasticity-robust standard errors are used in the subsequent sensitivity analysis to assess the robustness of statistical inference.
+
+## 6. Robustness and Sensitivity Analysis
+
+### 6.1 Heteroskedasticity-Robust Standard Errors
+
+```{r}
+library(sandwich)
+library(lmtest)
+
+robust_vcov <- vcovHC(model4, type = "HC3")
+
+robust_results <- coeftest(
+  model4,
+  vcov. = robust_vcov
+)
+
+robust_results
+```
+
+```{r}
+robust_comparison <- tibble(
+  Term = names(coef(model4)),
+  Estimate = unname(coef(model4)),
+  OLS_SE = sqrt(diag(vcov(model4))),
+  Robust_SE = sqrt(diag(robust_vcov)),
+  Robust_p_value = robust_results[, 4]
+)
+
+knitr::kable(
+  robust_comparison,
+  digits = 5,
+  caption = "Conventional and HC3 Robust Standard Errors"
+)
+```
+
+```{r}
+waldtest(
+  model3,
+  model4,
+  vcov = function(x) vcovHC(x, type = "HC3"),
+  test = "F"
+)
+```
+
+After applying HC3 heteroskedasticity-robust standard errors, all three interaction terms remain negative and statistically significant at the 1% level. The robust Wald test also rejects the null hypothesis of equal paternal education slopes across birth cohorts (F = 20.20, p = 4.467 × 10⁻¹³). Although robust standard errors are larger than conventional OLS standard errors, the substantive conclusions remain unchanged. These findings suggest that the observed variation in intergenerational educational associations across birth cohorts is robust to heteroskedasticity.
+
+### 6.2 Survey-Weighted Regression
+
+```{r}
+weighted_model <- lm(
+  educ ~ paeduc * cohort + sex,
+  data = analysis_data,
+  weights = wtssps
+)
+
+summary(weighted_model)
+```
+
+```{r}
+weighted_comparison <- tibble(
+  Term = names(coef(model4)),
+  Unweighted = unname(coef(model4)),
+  Weighted = unname(coef(weighted_model)),
+  Difference = Weighted - Unweighted
+)
+
+knitr::kable(
+  weighted_comparison,
+  digits = 4,
+  caption = "Unweighted and Survey-Weighted Regression Estimates"
+)
+```
+
+```{r}
+get_cohort_slopes <- function(model) {
+  b <- coef(model)
+
+  c(
+    unname(b["paeduc"]),
+    unname(b["paeduc"] +
+      b["paeduc:cohort1940-1959"]),
+    unname(b["paeduc"] +
+      b["paeduc:cohort1960-1979"]),
+    unname(b["paeduc"] +
+      b["paeduc:cohort1980 or later"])
+  )
+}
+
+weighted_slopes <- tibble(
+  cohort = levels(analysis_data$cohort),
+  Unweighted = get_cohort_slopes(model4),
+  Weighted = get_cohort_slopes(weighted_model)
+)
+
+knitr::kable(
+  weighted_slopes,
+  digits = 4,
+  caption = "Cohort-Specific Slopes With and Without Survey Weights"
+)
+```
+
+```{r}
+weighted_slopes_long <- weighted_slopes %>%
+  pivot_longer(
+    cols = c(Unweighted, Weighted),
+    names_to = "Model",
+    values_to = "Estimate"
+  )
+weighted_slopes_long <- weighted_slopes_long %>%
+  mutate(
+    cohort = factor(
+      cohort,
+      levels = c(
+        "Before 1940",
+        "1940-1959",
+        "1960-1979",
+        "1980 or later"
+      )
+    )
+  )
+ggplot(
+  weighted_slopes_long,
+  aes(
+    x = cohort,
+    y = Estimate,
+    color = Model,
+    group = Model
+  )
+) +
+  geom_line(linewidth = 1) +
+  geom_point(size = 3) +
+  scale_color_manual(
+    values = c(
+      "Unweighted" = "steelblue",
+      "Weighted" = "darkorange"
+    )
+  ) +
+  labs(
+    title = "Sensitivity to Survey Weights",
+    subtitle = "Sex-adjusted regression estimates",
+    x = "Birth cohort",
+    y = "Paternal education coefficient",
+    color = "Model"
+  ) +
+  theme_minimal(base_size = 11) +
+  theme(legend.position = "bottom")
+```
+
+The survey-weighted regression produces results consistent with the unweighted interaction model. Although weighting slightly increases the estimated paternal education slopes across all four birth cohorts, their relative ordering and non-monotonic pattern remain unchanged. The strongest association is observed among respondents born before 1940, while the weakest association occurs in the 1940–1959 cohort. These findings suggest that the main conclusions are robust to the application of survey weights. However, this analysis compares weighted point estimates rather than fully accounting for the complex survey design.
+
+## 7. Maternal Education Analysis
+
+### 7.1 Prepare Maternal Education Data
+
+```{r}
+maternal_data <- analysis_data %>%
+  filter(
+    !is.na(maeduc),
+    between(maeduc, 0, 20)
+  )
+
+nrow(maternal_data)
+
+table(maternal_data$cohort)
+```
+
+### 7.2 Maternal Education Regression Models
+
+```{r}
+# Reduced model
+model_m1 <- lm(
+  educ ~ maeduc + cohort + sex,
+  data = maternal_data
+)
+
+# Full interaction model
+model_m2 <- lm(
+  educ ~ maeduc * cohort + sex,
+  data = maternal_data
+)
+
+summary(model_m1)
+
+summary(model_m2)
+```
+
+### 7.3 Model Comparison and Robust Inference
+
+```{r}
+# Conventional F-test
+anova(model_m1, model_m2)
+
+# HC3 robust Wald test
+library(lmtest)
+library(sandwich)
+
+waldtest(
+  model_m1,
+  model_m2,
+  vcov = function(x) vcovHC(x, type = "HC3"),
+  test = "F"
+)
+```
+
+### 7.4 Cohort-Specific Maternal Education Slopes
+
+```{r}
+library(emmeans)
+
+maternal_slopes <- emtrends(
+  model_m2,
+  specs = "cohort",
+  var = "maeduc",
+  vcov. = vcovHC(model_m2, type = "HC3")
+)
+
+maternal_slopes_df <- as.data.frame(
+  confint(maternal_slopes)
+)
+
+knitr::kable(
+  maternal_slopes_df,
+  digits = 4,
+  caption = "Cohort-Specific Maternal Education Slopes"
+)
+```
+
+### 7.5 Visualization of Maternal Education Slopes
+
+```{r}
+maternal_slopes_df <- maternal_slopes_df %>%
+  mutate(
+    cohort = factor(
+      cohort,
+      levels = c(
+        "Before 1940",
+        "1940-1959",
+        "1960-1979",
+        "1980 or later"
+      )
+    )
+  )
+
+ggplot(
+  maternal_slopes_df,
+  aes(x = cohort, y = maeduc.trend, group = 1)
+) +
+  geom_line(
+    color = "seagreen",
+    linewidth = 1
+  ) +
+  geom_point(
+    color = "seagreen",
+    size = 3
+  ) +
+  geom_errorbar(
+    aes(ymin = lower.CL, ymax = upper.CL),
+    width = 0.12,
+    color = "seagreen"
+  ) +
+  geom_text(
+    aes(label = sprintf("%.3f", maeduc.trend)),
+    vjust = -1.5,
+    size = 3.5
+  ) +
+  scale_y_continuous(
+    expand = expansion(mult = c(0.1, 0.2))
+  ) +
+  labs(
+    title = "Maternal Education Across Birth Cohorts",
+    subtitle = "Sex-adjusted estimates with HC3 95% CIs",
+    x = "Birth cohort",
+    y = "Maternal education coefficient",
+    caption = "Source: GSS 1972–2024; unweighted OLS."
+  ) +
+  theme_minimal(base_size = 11)
+```
+
+### 7.6 Interpretation of Maternal Education Results
+
+The maternal education analysis includes 39,609 respondents and provides further evidence of generational changes in intergenerational educational associations. After adjusting for sex, the estimated maternal education coefficient decreases from 0.434 among respondents born before 1940 to 0.320 among those born in 1980 or later, representing an overall reduction of approximately 26.3%. The interaction terms remain jointly significant under the HC3 robust Wald test (F = 20.086, p \< 0.001).
+
+Although the association does not decline monotonically across cohorts, the overall pattern is consistent with the paternal education analysis. These findings suggest that the weakening of intergenerational educational associations is not specific to paternal education. However, differences in sample composition limit direct comparisons between the paternal and maternal estimates.
+
+## 8. Common-Sample Parental Education Comparison
+
+### 8.1 Prepare Common-Sample Data
+
+```{r}
+common_data <- maternal_data %>%
+  filter(
+    !is.na(paeduc),
+    !is.na(maeduc),
+    between(paeduc, 0, 20),
+    between(maeduc, 0, 20)
+  )
+
+nrow(common_data)
+
+table(common_data$cohort)
+```
+
+### 8.2 Fit Common-Sample Regression Models
+
+```{r}
+model_father_common <- lm(
+  educ ~ paeduc * cohort + sex,
+  data = common_data
+)
+
+model_mother_common <- lm(
+  educ ~ maeduc * cohort + sex,
+  data = common_data
+)
+
+summary(model_father_common)
+
+summary(model_mother_common)
+```
+
+### 8.3 Estimate Cohort-Specific Parental Education Slopes
+
+```{r}
+library(emmeans)
+library(sandwich)
+
+father_common_slopes <- as.data.frame(
+  emtrends(
+    model_father_common,
+    specs = ~ cohort,
+    var = "paeduc",
+    vcov. = vcovHC(model_father_common, type = "HC3")
+  )
+)
+
+mother_common_slopes <- as.data.frame(
+  emtrends(
+    model_mother_common,
+    specs = ~ cohort,
+    var = "maeduc",
+    vcov. = vcovHC(model_mother_common, type = "HC3")
+  )
+)
+
+parent_comparison <- bind_rows(
+  father_common_slopes %>%
+    transmute(
+      cohort,
+      Parent = "Father",
+      Estimate = paeduc.trend,
+      SE,
+      Lower = lower.CL,
+      Upper = upper.CL
+    ),
+  mother_common_slopes %>%
+    transmute(
+      cohort,
+      Parent = "Mother",
+      Estimate = maeduc.trend,
+      SE,
+      Lower = lower.CL,
+      Upper = upper.CL
+    )
+)
+
+knitr::kable(
+  parent_comparison,
+  digits = 4,
+  caption = "Parental Education Slopes on a Common Sample"
+)
+```
+
+### 8.4 Visualize Paternal and Maternal Education Associations
+
+```{r}
+parent_comparison <- parent_comparison %>%
+  mutate(
+    cohort = factor(
+      cohort,
+      levels = c(
+        "Before 1940",
+        "1940-1959",
+        "1960-1979",
+        "1980 or later"
+      )
+    )
+  )
+
+ggplot(
+  parent_comparison,
+  aes(
+    x = cohort,
+    y = Estimate,
+    color = Parent,
+    group = Parent
+  )
+) +
+  geom_line(linewidth = 0.8) +
+  geom_point(size = 3) +
+  geom_errorbar(
+    aes(ymin = Lower, ymax = Upper),
+    width = 0.1
+  ) +
+  scale_color_manual(
+    values = c(
+      "Father" = "steelblue",
+      "Mother" = "seagreen"
+    )
+  ) +
+  labs(
+    title = "Parental Education Across Birth Cohorts",
+    subtitle = "Common-sample estimates with HC3 95% CIs",
+    x = "Birth cohort",
+    y = "Estimated education coefficient",
+    color = "Parent",
+    caption = "Source: GSS 1972–2024; unweighted OLS."
+  ) +
+  theme_minimal(base_size = 11) +
+  theme(
+    legend.position = "bottom",
+    plot.title = element_text(face = "bold")
+  )
+```
+
+### 8.5 Compare Changes Across Generations
+
+```{r}
+generational_change <- parent_comparison %>%
+  group_by(Parent) %>%
+  summarise(
+    Earliest = Estimate[cohort == "Before 1940"],
+    Latest = Estimate[cohort == "1980 or later"],
+    Absolute_Decline = Earliest - Latest,
+    Percentage_Decline =
+      100 * (Earliest - Latest) / Earliest,
+    .groups = "drop"
+  )
+
+knitr::kable(
+  generational_change,
+  digits = 4,
+  caption = "Changes in Parental Education Associations"
+)
+```
+
+### 8.6 Interpretation of Common-Sample Results
+
+Using a common sample of 39,609 respondents, both paternal and maternal education remain positively associated with respondents' educational attainment across all birth cohorts. Between the earliest and latest cohorts, the estimated paternal education coefficient decreases from 0.3823 to 0.3232 (15.47%), while the maternal education coefficient decreases from 0.4339 to 0.3196 (26.33%). Although the decline is not monotonic, these findings suggest an overall weakening of intergenerational educational associations. The paternal and maternal estimates also converge in the most recent cohort. However, these differences are descriptive rather than evidence of statistically different rates of decline or independent causal effects.
+
+# 
