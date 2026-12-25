@@ -64,6 +64,4 @@ To reproduce the analysis:
 3. Update the data file path in the QMD file to match your local environment.
 4. Open the QMD file in RStudio and render the document.
 
-## AI Attribution
 
-ChatGPT was used to assist with research question development, R programming, debugging, statistical interpretation, and documentation. All reported empirical results were obtained from statistical analyses conducted in R.
